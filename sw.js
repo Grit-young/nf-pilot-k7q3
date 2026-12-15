@@ -1,5 +1,5 @@
 // 서비스 워커: 한 번 열면 오프라인에서도 열린다
-const CACHE = 'nf-0.2.0';
+const CACHE = 'nf-0.3.0';
 const FILES = ['./', 'index.html', 'manifest.webmanifest', 'icon.svg'];
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));

@@ -149,6 +149,16 @@ textarea:focus, input:focus { outline: 3px solid #f6b99b; border-color: var(--or
 
 .toast { position: fixed; left: 50%; bottom: 150px; transform: translateX(-50%); background: var(--navy); color: #fff; padding: 12px 18px; border-radius: 14px; font-size: 15px; z-index: 60; max-width: 90%; text-align: center; }
 
+.chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 12px; }
+.qchip { min-height: 44px; padding: 0 16px; border-radius: 22px; background: #eef1f6; color: var(--navy); font-weight: 700; font-size: 15px; }
+.qchip.on { background: var(--navy); color: #fff; }
+.lab2 { font-size: 14px; font-weight: 700; color: var(--sub); margin: 14px 0 4px; }
+.editpanel { padding: 4px 0 6px; }
+.li2 { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line); font-size: 15px; }
+.li2 .two { display: flex; gap: 6px; flex: none; }
+.li2 .tiny { min-height: 40px; padding: 0 12px; border-radius: 12px; background: #eef1f6; font-size: 14px; font-weight: 700; color: var(--navy); }
+.li2 small { color: var(--sub); font-size: 14px; }
+.card.inner { background: #f7f9fc; box-shadow: none; margin: 10px 0 0; }
 @media (min-width: 900px) {
   #app { max-width: 620px; }
 }
@@ -426,6 +436,264 @@ function parseRoster(text) {
   return { students, errors };
 }
 
+// ---- src/content/writer.js
+// 학부모에게 나가는 글을 짧은 편지 모양으로 쓰는 글쓰기 엔진
+// 짜임: 인사 / 마음을 여는 줄 / 수납 안내 / 배려 한 줄 / 맺음
+// 학부모 한 분마다 결(다정 간결 분명 안심)과 호칭과 고정 지침이 달라진다
+// 규칙: 쉼표 가운뎃점 문장 끝 마침표 이모지 긴 줄표를 쓰지 않는다 (scripts/check.mjs 가 검사)
+// 학부모 글에는 AI나 직원 이름을 드러내지 않는다 원장 이름으로 나간다
+// 지어낸 사실은 쓰지 않는다 아이 이야기는 원장님이 적은 한 문장만 쓴다
+
+
+const TONE_KEYS = ['warm', 'brief', 'clear', 'calm'];
+
+const TONE_LABEL = {
+  warm: '다정형',
+  brief: '간결형',
+  clear: '분명형',
+  calm: '안심형',
+};
+
+const TONE_HINT = {
+  warm: '마음을 먼저 건네고 천천히 말합니다',
+  brief: '바쁜 분께 핵심만 짧게 말합니다',
+  clear: '날짜와 금액과 방법을 분명하게 말합니다',
+  calm: '걱정을 먼저 덜어 드리고 부드럽게 말합니다',
+};
+
+const DEFAULT_STYLE = {
+  tone: 'warm',
+  call: '학부모님',
+  childFirst: false,
+  factFirst: false,
+  long: false,
+  account: false,
+  add: [],
+  drop: [],
+  praise: null,
+};
+
+function hash(str) {
+  let h = 2166136261;
+  for (const ch of String(str)) {
+    h ^= ch.charCodeAt(0);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function hasBatchim(ch) {
+  const c = ch.charCodeAt(0);
+  return c >= 0xac00 && c <= 0xd7a3 && (c - 0xac00) % 28 !== 0;
+}
+
+function givenName(full) {
+  const n = String(full || '').trim();
+  if (n.length >= 4) return n.slice(2);
+  if (n.length >= 2) return n.slice(1);
+  return n;
+}
+
+function childCall(given) {
+  if (!given) return '아이';
+  return hasBatchim(given[given.length - 1]) ? `${given}이` : given;
+}
+
+function childSubject(given) {
+  if (!given) return '아이가';
+  return hasBatchim(given[given.length - 1]) ? `${given}이가` : `${given}가`;
+}
+
+function won(n) {
+  return `${Number(n) || 0}원`;
+}
+
+function directorTitle(director) {
+  const d = String(director || '').trim();
+  if (!d) return '원장';
+  return d.includes('원장') ? d : `${d} 원장`;
+}
+
+const SEASON = {
+  1: ['새해가 막 시작되어', '마음이 분주한 때입니다'],
+  2: ['겨울방학과 새 학기 준비로', '분주한 때입니다'],
+  3: ['새 학기에 적응하느라', '아이도 가정도 바쁜 때입니다'],
+  4: ['새 학기에 조금씩', '자리를 잡아 가는 때입니다'],
+  5: ['날이 좋아진 만큼', '아이들 마음도 들뜨는 때입니다'],
+  6: ['여름이 다가오며', '학기가 한 고비를 넘는 때입니다'],
+  7: ['기말과 방학 준비로', '바쁜 때입니다'],
+  8: ['더운 날씨에', '건강 잘 챙기고 계시지요'],
+  9: ['2학기가 시작되어', '다시 리듬을 잡아 가는 때입니다'],
+  10: ['아침저녁으로 선선해져', '공부하기 좋은 때입니다'],
+  11: ['날이 차가워지고', '기말을 준비하는 때입니다'],
+  12: ['한 해를 정리하느라', '마음이 바쁜 때입니다'],
+};
+
+function factLines(kind, tone, v, P) {
+  const { m, due, fee } = v;
+  switch (kind) {
+    case 'upcoming':
+      if (tone === 'brief') return [`${m}월 수업료 ${fee}`, `납부일은 ${due}입니다`];
+      if (tone === 'clear') return [`${m}월 수업료 안내입니다`, `금액 ${fee}`, `납부일 ${due}`];
+      if (tone === 'calm') return [`${m}월 수업료 납부일은`, `${due}이고 ${fee}입니다`, '서두르지 않으셔도 되도록', '미리 알려드립니다'];
+      return P(
+        [
+          [`${m}월 수업료 납부일이`, `${due}로 다가와`, '미리 말씀드립니다', `금액은 ${fee}입니다`],
+          [`${m}월 수업료 안내를 드립니다`, `납부일은 ${due}이고`, `금액은 ${fee}입니다`, '준비하실 시간이 되시도록', '미리 알려드려요'],
+        ],
+        'fact'
+      );
+    case 'thanks':
+      if (tone === 'brief') return [`${m}월 수업료`, '입금 확인했습니다'];
+      if (tone === 'clear') return [`${m}월 수업료 ${fee}`, '입금 확인했습니다', '정상 처리되었습니다'];
+      if (tone === 'calm') return [`${m}월 수업료 입금이`, '확인되었습니다', '더 챙기실 일은 없습니다'];
+      return P(
+        [
+          [`${m}월 수업료`, '잘 받았습니다', '늘 믿고 맡겨 주셔서', '고맙습니다'],
+          [`${m}월 수업료 입금을`, '확인했습니다', '아이를 믿고 보내 주시는 마음', '잘 알고 있습니다'],
+        ],
+        'fact'
+      );
+    case 'confirm1':
+      if (tone === 'brief') return [`${m}월 수업료 입금이`, '확인되지 않아 연락드립니다', '이미 보내셨다면', '말씀해 주세요'];
+      if (tone === 'clear') return [`${m}월 수업료 ${fee}`, `납부일 ${due} 기준으로`, '입금이 확인되지 않았습니다', '이미 보내셨다면', '입금자명을 알려 주세요', '바로 맞춰 보겠습니다'];
+      if (tone === 'calm') return [`${m}월 수업료 입금이`, '아직 보이지 않아', '한 번 확인드립니다', '대수롭지 않은 일일 수 있으니', '부담 갖지 않으셔도 됩니다', '이미 보내셨다면 알려만 주세요'];
+      return P(
+        [
+          [`${m}월 수업료 입금이`, '아직 제 쪽에서 보이지 않아', '조심스럽게 여쭙니다', '이미 보내셨는데', '제가 놓친 것일 수 있으니', '편하게 말씀 주세요'],
+          [`${m}월 수업료 입금 건으로`, '잠시 연락드렸어요', '벌써 보내셨다면', '제가 확인을 못 한 것이니', '알려만 주세요'],
+        ],
+        'fact'
+      );
+    case 'confirm2':
+      if (tone === 'brief') return [`${m}월 수업료 입금 건으로`, '한 번 더 연락드립니다', '확인 부탁드립니다'];
+      if (tone === 'clear') return [`${m}월 수업료 ${fee}`, '입금이 아직 확인되지 않아', '다시 안내드립니다', `납부일은 ${due}였습니다`, '입금 예정일을 알려 주시면', '그날로 기록해 두겠습니다'];
+      if (tone === 'calm') return [`${m}월 수업료 입금 건으로`, '다시 한번 연락드립니다', '불편하게 해 드리려는 것이 아니라', '제 쪽 확인을 마무리하려는 것입니다', '가능한 날짜만 알려 주세요'];
+      return [`${m}월 수업료 입금 건으로`, '한 번 더 연락드립니다', '바쁜 때라 잊으셨을 수도', '사정이 있으실 수도 있다고', '생각합니다', '편하게 말씀해 주시면', '방법을 같이 찾겠습니다'];
+    case 'promise-missed':
+      if (tone === 'brief') return ['말씀해 주신 날짜가 지나', `${m}월 수업료 입금을 확인드립니다`];
+      if (tone === 'clear') return [`${m}월 수업료 ${fee}`, '말씀해 주신 날짜가 지나', '입금 여부를 확인드립니다', '새 입금 예정일을 알려 주세요'];
+      if (tone === 'calm') return ['말씀해 주셨던 날짜가 지나', `${m}월 수업료 입금을`, '조심스럽게 확인드립니다', '일정이 바뀌셨다면', '새 날짜만 알려 주세요', '부담 갖지 않으셔도 됩니다'];
+      return ['말씀해 주셨던 날짜가 지나', `${m}월 수업료 입금을`, '조심스럽게 확인드립니다', '일정이 바뀌셨다면', '새 날짜만 알려 주세요'];
+    default:
+      return [];
+  }
+}
+
+const CLOSE = {
+  warm: [['늘 감사합니다'], ['오늘도 편안한 하루 보내세요'], ['건강 잘 챙기세요']],
+  brief: [['감사합니다']],
+  clear: [['확인 부탁드립니다', '감사합니다']],
+  calm: [['편하게 말씀 주세요', '감사합니다']],
+};
+
+// 글을 만든다 / 돌려주는 것: text 와 notes(원장님께 알릴 말)
+function composeMessage(kind, ctx, style0) {
+  const style = { ...DEFAULT_STYLE, ...(style0 || {}) };
+  const tone = TONE_KEYS.includes(style.tone) ? style.tone : 'warm';
+  const notes = [];
+  const seed = ctx.seed || `${ctx.name}|${ctx.month}|${kind}`;
+  const P = (list, salt) => list[hash(`${seed}:${salt}`) % list.length];
+
+  const m = monthNumber(`${ctx.month}-01`);
+  const due = `${monthNumber(ctx.dueDate)}월 ${dayNumber(ctx.dueDate)}일`;
+  const fee = won(ctx.fee);
+  const given = givenName(ctx.name);
+  const call = style.call || '학부모님';
+  const who = `${childCall(given)} ${call}`;
+  const v = { m, due, fee };
+
+  // 줄마다 종류를 붙여 둔다 (고치기에서 빼도 되는 줄과 안 되는 줄을 가른다)
+  const items = [];
+  const add = (type, lines) => lines.forEach((t) => items.push({ type, t }));
+
+  add('greet', [`${who} 안녕하세요`]);
+  if (String(ctx.director || '').trim()) add('greet', [ctx.academy, `${directorTitle(ctx.director)}입니다`]);
+  else add('greet', [`${ctx.academy} 원장입니다`]);
+
+  const praise = style.praise && style.praise.text ? String(style.praise.text).trim() : '';
+  let praiseLines = [];
+  if (praise) {
+    const lead = praise.startsWith(given) ? praise : `${childSubject(given)} ${praise}`;
+    const bridge = P(
+      [
+        ['수업하다가 제가 먼저 기뻐서', `${call}께 전합니다`],
+        ['이런 모습은 꼭', `${call}께 말씀드리고 싶었습니다`],
+        ['오래 기억에 남아', `${call}께 먼저 전합니다`],
+      ],
+      'bridge'
+    );
+    praiseLines = [lead, ...bridge];
+  } else if (style.childFirst) {
+    notes.push('칭찬 먼저는 아이 이야기 한 문장이 있을 때 쓸 수 있습니다');
+  }
+
+  const facts = factLines(kind, tone, v, P);
+  // 기록에서 나온 사실만 쓴다 (지난달들을 모두 기한 안에 낸 분)
+  const hist = ctx.hist || { total: 0, late: 0 };
+  const steady = hist.total >= 3 && hist.late === 0;
+  const factFirst = style.factFirst || (!style.childFirst && (tone === 'brief' || tone === 'clear'));
+
+  if (factFirst) {
+    add('fact', facts);
+  } else {
+    if (praiseLines.length) {
+      add('praise', praiseLines);
+      if (kind !== 'thanks') add('opener', P([['수업료 이야기도 잠깐 드립니다'], ['한 가지 안내도 함께 드립니다']], 'pivot'));
+    } else if (kind !== 'thanks') {
+      if (steady && (tone === 'warm' || tone === 'calm')) {
+        add('opener', [`지난 ${hist.total}달 동안`, '한 번도 늦으신 적이 없어서']);
+      } else if (tone === 'warm') {
+        const season = SEASON[m] || SEASON[12];
+        add('opener', P([season, ['늘 아이를 믿고', '맡겨 주셔서 감사합니다']], 'open'));
+      } else if (tone === 'calm') {
+        add('opener', P([['아이 수업은 제가', '곁에서 잘 살피고 있습니다'], ['먼저 말씀드리면', '수업은 평소처럼 잘 이어가고 있습니다']], 'open'));
+      }
+    }
+    add('fact', facts);
+  }
+
+  if (steady && tone === 'clear' && kind !== 'thanks' && kind !== 'upcoming') {
+    add('care', [`지난 ${hist.total}달은 모두`, '기한 안에 입금해 주셨습니다']);
+  }
+  if (steady && tone === 'warm' && kind === 'thanks' && ctx.paidOnTime) {
+    add('care', [`벌써 ${hist.total}달째`, '기한 안에 보내 주셔서', '늘 든든합니다']);
+  }
+
+  if (style.account && kind !== 'thanks') {
+    if (ctx.account) add('care', ['입금 계좌', String(ctx.account)]);
+    else notes.push('설정에 입금 계좌를 적으면 문자에 넣어 드립니다');
+  }
+
+  if (factFirst && praiseLines.length) {
+    add('praise', ['그리고', ...praiseLines]);
+  }
+
+  if (style.long) add('care', ['궁금하신 점은', '전화나 문자로 편하게', '말씀해 주세요']);
+
+  add('close', P(CLOSE[tone], 'close'));
+
+  // 말로 시킨 고치기: 빼기는 인사와 수납 안내를 건드리지 않는다
+  for (const w of style.drop || []) {
+    let hit = false;
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const it = items[i];
+      if (it.type === 'greet' || it.type === 'fact') continue;
+      if (it.t.includes(w)) {
+        items.splice(i, 1);
+        hit = true;
+      }
+    }
+    if (!hit) notes.push(`"${w}"가 들어간 줄을 찾지 못해 그대로 두었습니다`);
+  }
+  for (const a of style.add || []) {
+    const closeAt = items.findIndex((x) => x.type === 'close');
+    items.splice(closeAt < 0 ? items.length : closeAt, 0, { type: 'add', t: a });
+  }
+
+  return { text: items.map((x) => x.t).join('\n'), notes };
+}
+
 // ---- src/content/templates.js
 // 학부모에게 나가는 글과 화면 글은 모두 이 폴더에서만 만든다
 // 규칙: 쉼표 가운뎃점 문장 끝 마침표 이모지 긴 줄표를 쓰지 않는다 (scripts/check.mjs 가 검사)
@@ -447,58 +715,9 @@ const GRADE_LABEL = {
   direct: '원장님이 직접',
 };
 
-function sign(ctx) {
-  return ctx.director ? `${ctx.academy} ${ctx.director}` : ctx.academy;
-}
-
-function won(n) {
-  return `${Number(n) || 0}원`;
-}
-
-// 문자 초안 만들기 (입금이 확인되지 않은 때는 독촉이 아니라 확인 요청 말투만 쓴다)
-function compose(kind, ctx) {
-  const m = monthNumber(ctx.month + '-01');
-  const due = `${monthNumber(ctx.dueDate)}월 ${dayNumber(ctx.dueDate)}일`;
-  const head = `안녕하세요 ${ctx.academy}입니다`;
-  const who = `${ctx.name} 학부모님`;
-  switch (kind) {
-    case 'upcoming':
-      return [
-        head,
-        `${who} ${m}월 수업료 ${won(ctx.fee)} 납부일이 ${due}입니다`,
-        '미리 안내드립니다',
-        '감사합니다',
-        sign(ctx),
-      ].join('\n');
-    case 'thanks':
-      return [head, `${who} ${m}월 수업료 입금 확인했습니다`, '감사합니다', sign(ctx)].join('\n');
-    case 'confirm1':
-      return [
-        head,
-        `${who} ${m}월 수업료 입금이 아직 확인되지 않아 연락드렸습니다`,
-        '이미 보내셨다면 말씀해 주세요 다시 확인하겠습니다',
-        '감사합니다',
-        sign(ctx),
-      ].join('\n');
-    case 'confirm2':
-      return [
-        head,
-        `${who} ${m}월 수업료 입금 확인이 필요해 한 번 더 안내드립니다`,
-        '편하실 때 확인 부탁드립니다',
-        '혹시 사정이 있으시면 편하게 말씀해 주세요',
-        sign(ctx),
-      ].join('\n');
-    case 'promise-missed':
-      return [
-        head,
-        `${who} 말씀해 주신 날짜가 지나 ${m}월 수업료 입금 여부를 확인드립니다`,
-        '이미 보내셨다면 알려 주세요',
-        '감사합니다',
-        sign(ctx),
-      ].join('\n');
-    default:
-      return '';
-  }
+// 문자 초안 만들기는 writer.js 가 한다 (짧은 편지 모양 / 학부모별 결)
+function compose(kind, ctx, style) {
+  return composeMessage(kind, ctx, style).text;
 }
 
 // 카드에 들어가는 뜻 / 할 일 / 기대 효과 글
@@ -606,7 +825,37 @@ const T = {
   noPhone: '전화번호가 없어 원장님이 직접 챙겨 주세요',
   sensitiveNote: '원장님이 직접 챙기기로 표시한 학생입니다',
   sendNext: '다음 글 보내기',
-};
+  instrTitle: '말로 고치기',
+  instrLabel: '어떻게 고칠까요',
+  instrPlaceholder: '예 더 짧게 / 금액 먼저',
+  instrGo: '고치기',
+  instrKeep: '이 학부모에게 계속',
+  instrUndo: '취소',
+  instrNone: '알아듣지 못했어요 이렇게 말해 보세요',
+  instrNote: '자유롭게 쓴 문장은 아직 알아듣지 못합니다 위 버튼이나 예시처럼 말해 주세요',
+  praiseNote: '이 한 문장은 다음 글에 한 번 들어가고 14일이 지나면 쓰지 않습니다',
+  praiseBtn: '넣기',
+  manualTitle: '직접 고치기',
+  profileBtn: '이 학부모와 소통하는 방식',
+  toneTitle: '글의 결',
+  toneDefault: '원장님 기본 말투 따르기',
+  callTitle: '부르는 말',
+  rulesTitle: '고정한 지침',
+  rulesNone: '아직 없습니다',
+  ruleAdd: '지침 넣기',
+  ruleDel: '지우기',
+  rulePlaceholder: '예 항상 짧게 / 어머님으로 불러 줘',
+  analyzeTitle: '대화에서 결 알아보기',
+  analyzeHint: '카톡이나 문자 내용을 붙여 넣거나 통화에서 들은 것을 적어 주세요 붙여 넣은 글은 저장하지 않고 결과만 남깁니다',
+  analyzeBtn: '결 알아보기',
+  analyzeApply: '맞아요 적용하기',
+  analyzeGuess: '추정입니다 원장님이 맞다고 하실 때만 적용됩니다',
+  previewTitle: '지금 설정으로 쓰면 이렇게 나갑니다',
+  academyStyleTitle: '원장님 기본 말투',
+  academyStyleHint: '학부모 한 분씩 따로 정하지 않으면 이 말투로 씁니다',
+  accountLabel: '입금 계좌 (글에 넣을 때만 씁니다)',
+  parentListTitle: '학부모별 소통 방식',
+  closeBtn: '닫기',};
 
 // 검사용: 화면 글과 모든 문자 초안 샘플을 한 번에 돌려준다
 function sampleTexts() {
@@ -631,9 +880,213 @@ function sampleTexts() {
   for (const h of [null, { total: 5, late: 0 }, { total: 6, late: 4 }, { total: 6, late: 2 }]) {
     out.push(...historyReasons(h));
   }
-  return out.filter(Boolean);
+  const base = { academy: '해법수학 샘플학원', director: '김원장', name: '이서연', month: '2026-12', dueDate: '2026-12-05', fee: 250000, d: 3, account: '광주은행 123-45-678901', hist: { total: 4, late: 0 }, paidOnTime: true };
+  const opts = [
+    {},
+    { call: '어머님', long: true, account: true },
+    { childFirst: true, praise: { text: '어제 분수 문제를 끝까지 풀었어요' } },
+    { factFirst: true, praise: { text: '어제 분수 문제를 끝까지 풀었어요' }, add: ['항상 건강하세요'] },
+  ];
+  for (const tone of TONE_KEYS) {
+    for (const kind of Object.keys(KIND_LABEL)) {
+      for (const o of opts) out.push(composeMessage(kind, base, { tone, ...o }).text);
+    }
+  }
+  out.push(...Object.values(TONE_LABEL), ...Object.values(TONE_HINT));  return out.filter(Boolean);
 }
 
+
+// ---- src/core/profile.js
+// 학부모 한 분마다의 소통 방식 (결 / 호칭 / 고정 지침) 과 원장님 기본 말투
+// 층: 원장님 기본 말투 -> 학부모 프로필 -> 이번 글만 고치기 (뒤가 앞을 덮는다)
+// 대화 내용은 저장하지 않는다 붙여 넣은 글에서 얻은 결과(결과 이름과 근거 낱말)만 남긴다
+// 성향은 추정이다 원장님이 맞다고 눌러야 적용된다 부모 직업 추정과 심리검사 원문은 쓰지 않는다
+
+
+const PRAISE_FRESH_DAYS = 14;
+
+function ensureProfiles(state) {
+  if (!state.profiles) state.profiles = {};
+  if (state.academy) {
+    if (!state.academy.style) state.academy.style = { tone: 'warm', rules: [] };
+    if (typeof state.academy.account !== 'string') state.academy.account = '';
+  }
+  return state;
+}
+
+function emptyProfile() {
+  return { tone: null, call: null, rules: [], praise: null, basis: [], basisDate: null };
+}
+
+function getProfile(state, studentId) {
+  return (state.profiles && state.profiles[studentId]) || emptyProfile();
+}
+
+function updateProfile(state, studentId, patch) {
+  ensureProfiles(state);
+  const cur = { ...emptyProfile(), ...(state.profiles[studentId] || {}) };
+  state.profiles[studentId] = { ...cur, ...patch };
+  return state.profiles[studentId];
+}
+
+function addProfileRule(state, studentId, text) {
+  const cur = getProfile(state, studentId);
+  const t = String(text || '').trim();
+  if (!t || cur.rules.includes(t)) return cur;
+  return updateProfile(state, studentId, { rules: [...cur.rules, t] });
+}
+
+function removeProfileRule(state, studentId, index) {
+  const cur = getProfile(state, studentId);
+  return updateProfile(state, studentId, { rules: cur.rules.filter((_, i) => i !== index) });
+}
+
+function addAcademyRule(state, text) {
+  ensureProfiles(state);
+  const t = String(text || '').trim();
+  if (t && !state.academy.style.rules.includes(t)) state.academy.style.rules.push(t);
+}
+
+function removeAcademyRule(state, index) {
+  ensureProfiles(state);
+  state.academy.style.rules = state.academy.style.rules.filter((_, i) => i !== index);
+}
+
+/* ---------- 말로 한 고치기 지시 읽기 ---------- */
+
+const QUOTE = /["“”'‘’「」『』]([^"“”'‘’「」『』]{1,80})["“”'‘’「」『』]/;
+
+function has(t, words) {
+  return words.some((w) => t.includes(w));
+}
+
+// 지시 한 줄을 고치기 동작 목록으로 바꾼다 / 알아듣지 못하면 understood 가 false
+function parseInstruction(text) {
+  const t = String(text || '').trim();
+  const ops = [];
+  if (!t) return { ops, understood: false, label: '' };
+  const q = t.match(QUOTE);
+  const quoted = q ? q[1].trim() : '';
+
+  if (quoted && has(t, ['넣어', '써 ', '써줘', '써 줘', '추가', '붙여', '적어'])) ops.push({ op: 'add', text: quoted });
+  else if (quoted && has(t, ['빼', '지워', '없애', '삭제'])) ops.push({ op: 'drop', word: quoted });
+
+  if (!ops.length) {
+    if (has(t, ['계좌']) && has(t, ['빼', '말고', '넣지', '없애'])) ops.push({ op: 'account', on: false });
+    else if (has(t, ['계좌'])) ops.push({ op: 'account', on: true });
+  }
+  if (has(t, ['칭찬 먼저', '칭찬부터', '아이 이야기 먼저', '아이 얘기 먼저', '아이 이야기부터', '아이 얘기부터'])) ops.push({ op: 'childFirst', on: true });
+  if (has(t, ['금액 먼저', '핵심 먼저', '숫자 먼저', '본론 먼저', '바로 본론', '용건 먼저'])) ops.push({ op: 'factFirst', on: true });
+  if (has(t, ['길게', '자세히', '더 써', '더 길게', '풍성'])) ops.push({ op: 'long', on: true });
+
+  if (!ops.some((o) => o.op === 'add' || o.op === 'drop')) {
+    if (has(t, ['짧게', '간단', '간결', '줄여', '한두 줄'])) ops.push({ op: 'tone', value: 'brief' });
+    else if (has(t, ['따뜻', '다정', '부드럽', '딱딱하지', '덜 딱딱', '독촉', '친근'])) ops.push({ op: 'tone', value: 'warm' });
+    else if (has(t, ['분명', '명확', '구체', '정확', '근거'])) ops.push({ op: 'tone', value: 'clear' });
+    else if (has(t, ['안심', '걱정 덜', '차분', '편안하게'])) ops.push({ op: 'tone', value: 'calm' });
+  }
+
+  const callHit = t.match(/(어머님|아버님|학부모님|할머님|할아버님)/);
+  if (callHit && has(t, ['호칭', '부르', '불러', '라고', '으로'])) ops.push({ op: 'call', value: callHit[1] });
+
+  return { ops, understood: ops.length > 0, label: describe(ops) };
+}
+
+const OP_EXAMPLES = ['더 따뜻하게', '더 짧게', '금액 먼저', '칭찬 먼저', '계좌 안내 넣기', '어머님으로 불러 줘', '"항상 건강하세요" 넣어 줘', '"계절" 들어간 줄 빼 줘'];
+
+function describe(ops) {
+  const parts = [];
+  for (const o of ops) {
+    if (o.op === 'tone') parts.push({ warm: '더 따뜻하게', brief: '더 짧게', clear: '더 분명하게', calm: '더 안심되게' }[o.value]);
+    if (o.op === 'childFirst') parts.push('아이 이야기 먼저');
+    if (o.op === 'factFirst') parts.push('수납 안내 먼저');
+    if (o.op === 'long') parts.push('조금 더 길게');
+    if (o.op === 'account') parts.push(o.on ? '계좌 안내 넣기' : '계좌 안내 빼기');
+    if (o.op === 'add') parts.push(`"${o.text}" 넣기`);
+    if (o.op === 'drop') parts.push(`"${o.word}" 들어간 줄 빼기`);
+    if (o.op === 'call') parts.push(`${o.value}으로 부르기`);
+  }
+  return parts.join(' / ');
+}
+
+function applyOps(style, ops) {
+  for (const o of ops) {
+    if (o.op === 'tone') style.tone = o.value;
+    else if (o.op === 'childFirst') style.childFirst = o.on;
+    else if (o.op === 'factFirst') style.factFirst = o.on;
+    else if (o.op === 'long') style.long = o.on;
+    else if (o.op === 'account') style.account = o.on;
+    else if (o.op === 'add') style.add = [...style.add, o.text];
+    else if (o.op === 'drop') style.drop = [...style.drop, o.word];
+    else if (o.op === 'call') style.call = o.value;
+  }
+  return style;
+}
+
+// 이번 글에 쓸 스타일을 층층이 합친다
+function resolveStyle(state, studentId, extraInstr, today) {
+  const style = { ...DEFAULT_STYLE, add: [], drop: [] };
+  const base = (state.academy && state.academy.style) || { tone: 'warm', rules: [] };
+  if (TONE_KEYS.includes(base.tone)) style.tone = base.tone;
+  for (const r of base.rules || []) applyOps(style, parseInstruction(r).ops);
+
+  const p = getProfile(state, studentId);
+  if (TONE_KEYS.includes(p.tone)) style.tone = p.tone;
+  if (p.call) style.call = p.call;
+  for (const r of p.rules || []) applyOps(style, parseInstruction(r).ops);
+
+  for (const r of extraInstr || []) applyOps(style, parseInstruction(r).ops);
+
+  if (p.praise && p.praise.text && (!today || !p.praise.date || diffDays(today, p.praise.date) <= PRAISE_FRESH_DAYS)) style.praise = p.praise;
+  return style;
+}
+
+/* ---------- 붙여 넣은 대화에서 결 알아보기 ---------- */
+
+const CUES = {
+  brief: { words: ['넵', '네 확인', '확인했습니다', '알겠습니다', 'ㅇㅋ', '바빠', '바쁘', '짧게', '간단히', '문자로 주세요', '용건'], label: '짧고 바쁜 말투' },
+  warm: { words: ['ㅎㅎ', 'ㅠㅠ', '감사해요', '고마워', '덕분', '사랑', '우리 애', '우리 아이', '너무 좋', '!!', '^^'], label: '표현이 따뜻한 말투' },
+  clear: { words: ['얼마', '언제', '왜', '기준', '근거', '영수증', '현금영수증', '계좌', '비교', '점수', '성적', '몇 점', '퍼센트', '%', '자세히'], label: '숫자와 근거를 묻는 말투' },
+  calm: { words: ['걱정', '불안', '괜찮을까요', '혹시', '뒤처', '못 따라', '자신이 없', '스트레스', '힘들어하', '속상'], label: '걱정이 많이 보이는 말투' },
+};
+
+const SOFT_CUES = ['형편', '어렵', '여유가', '밀렸', '죄송', '사정'];
+
+// 돌려주는 것: tone(없으면 null) / evidence(근거 낱말) / reason / soft(조심 신호)
+function analyzeTone(text) {
+  const t = String(text || '');
+  const scores = {};
+  const evidence = {};
+  for (const [k, cue] of Object.entries(CUES)) {
+    let s = 0;
+    const found = [];
+    for (const w of cue.words) {
+      const n = t.split(w).length - 1;
+      if (n > 0) {
+        s += Math.min(n, 3);
+        found.push(w);
+      }
+    }
+    scores[k] = s;
+    evidence[k] = found;
+  }
+  const lines = t.split('\n').map((x) => x.trim()).filter(Boolean);
+  if (lines.length >= 3) {
+    const avg = lines.reduce((a, x) => a + x.length, 0) / lines.length;
+    if (avg <= 12) {
+      scores.brief += 2;
+      evidence.brief.push('짧게 끊은 문장');
+    }
+  }
+  const soft = SOFT_CUES.filter((w) => t.includes(w));
+  const ranked = Object.entries(scores).sort((a, b) => b[1] - a[1]);
+  const [topKey, topScore] = ranked[0];
+  const second = ranked[1][1];
+  if (topScore < 2 || topScore === second) {
+    return { tone: null, evidence: [], reason: '글만으로는 결을 짐작하기 어렵습니다 대화를 더 붙여 넣어 주세요', soft };
+  }
+  return { tone: topKey, evidence: evidence[topKey].slice(0, 5), reason: CUES[topKey].label, soft, confidence: topScore >= 4 ? '보통' : '낮음' };
+}
 
 // ---- src/core/policy.js
 // 3등급 안전장치
@@ -728,7 +1181,8 @@ function kindFor(d) {
 
 const ORDER = { direct: 0, approve: 1, auto: 2 };
 
-function buildCards(state, today) {
+// opts.instr 는 카드마다 이번 글만 고치는 지시 목록 { 카드키: [지시 ...] }
+function buildCards(state, today, opts) {
   if (!state.academy) return [];
   const pays = effectivePayments(state);
   const last = latestByKey(state);
@@ -767,6 +1221,7 @@ function buildCards(state, today) {
       }
 
       const { grade, why } = gradeFor(state, student, kind, today);
+      const hist = payHistory(pays, student, month);
       const ctx = {
         academy: state.academy.name,
         director: state.academy.director,
@@ -775,9 +1230,14 @@ function buildCards(state, today) {
         dueDate: due,
         fee: student.fee,
         d,
+        account: state.academy.account || '',
+        hist,
+        paidOnTime: Boolean(paid && paid.date <= due),
+        seed: `|${month}|${kind}`,
       };
+      const style = resolveStyle(state, student.id, opts && opts.instr ? opts.instr[key] : null, today);
+      const written = grade === 'direct' ? { text: '', notes: [] } : composeMessage(kind, ctx, style);
       const words = cardWords(kind, ctx);
-      const hist = payHistory(pays, student, month);
       const reasons = kind === 'thanks' || kind === 'upcoming' ? [] : historyReasons(hist);
       const evidence = [
         `납부일 ${due}`,
@@ -798,7 +1258,9 @@ function buildCards(state, today) {
         reasons,
         action: words.action,
         expect: words.expect,
-        draft: grade === 'direct' ? '' : compose(kind, ctx),
+        draft: written.text,
+        notes: written.notes,
+        praised: Boolean(style.praise) && grade !== 'direct',
         evidence,
         d,
       });
@@ -1274,6 +1736,11 @@ const ui = {
   opened: null,
   toast: '',
   rosterMsg: null,
+  instr: {},
+  fields: {},
+  openEdit: {},
+  profileId: null,
+  analysis: null,
 };
 
 function loadState() {
@@ -1317,8 +1784,10 @@ function showToast(msg) {
   render();
   setTimeout(() => {
     if (ui.toast === msg) {
+      // 화면 전체를 다시 그리지 않고 알림만 지운다 (입력 중인 칸이 흔들리지 않도록)
       ui.toast = '';
-      render();
+      const el = root.querySelector('.toast');
+      if (el) el.remove();
     }
   }, 2600);
 }
@@ -1374,7 +1843,7 @@ function cardApprove(c) {
       <p><b>기대</b>${esc(c.expect)}</p>
     </div>
     <div class="msg"><div class="lab">보낼 글</div><pre>${esc(edited)}</pre></div>
-    <details><summary>${esc(T.editBtn)}</summary><textarea data-edit="${esc(c.key)}">${esc(edited)}</textarea></details>
+    ${editPanel(c, edited)}
     <details><summary>${esc(T.evidenceBtn)}</summary><ul class="reasons">${c.evidence.map((r) => `<li>${esc(r)}</li>`).join('')}</ul></details>
     <div class="btns">
       <button class="btn ghost" data-act="hold" data-key="${esc(c.key)}">${esc(T.holdBtn)}</button>
@@ -1420,6 +1889,111 @@ function cardBatch(list) {
   </article>`;
 }
 
+/* ---------- 학부모별 글쓰기 (말로 고치기 / 소통 방식) ---------- */
+
+const QUICK = ['더 따뜻하게', '더 짧게', '금액 먼저', '계좌 안내 넣기'];
+const CALLS = ['학부모님', '어머님', '아버님'];
+
+function kid(key) {
+  return String(key).replace(/[^0-9A-Za-z]/g, '_');
+}
+
+function fieldValue(id, fallback) {
+  return esc(ui.fields[id] != null ? ui.fields[id] : fallback || '');
+}
+
+function chipRow(items, current, act, extra) {
+  return `<div class="chips">${items
+    .map((it) => `<button class="qchip${it.value === current ? ' on' : ''}" data-act="${act}" data-value="${esc(it.value)}" ${extra || ''}>${esc(it.label)}</button>`)
+    .join('')}</div>`;
+}
+
+function editPanel(c, edited) {
+  const id = kid(c.key);
+  const applied = ui.instr[c.key] || [];
+  const prof = getProfile(state, c.studentId);
+  const giv = childCall(givenName(c.name));
+  const quick = QUICK.concat(prof.praise && prof.praise.text ? ['칭찬 먼저'] : []);
+  const open = ui.openEdit[c.key] ? ' open' : '';
+  return `<details${open} data-open="${esc(c.key)}"><summary>${esc(T.editBtn)}</summary>
+    <div class="editpanel">
+      ${c.notes && c.notes.length ? `<p class="note bad">${c.notes.map(esc).join('<br>')}</p>` : ''}
+      <p class="lab2">${esc(T.instrTitle)}</p>
+      <div class="chips">${quick.map((q) => `<button class="qchip" data-act="instr-chip" data-key="${esc(c.key)}" data-text="${esc(q)}">${esc(q)}</button>`).join('')}</div>
+      <div class="field"><label for="i-${id}">${esc(T.instrLabel)}</label>
+        <input id="i-${id}" data-field="1" value="${fieldValue('i-' + id)}" placeholder="${esc(T.instrPlaceholder)}" autocomplete="off"></div>
+      <div class="btns"><button class="btn navy" data-act="instr-go" data-key="${esc(c.key)}">${esc(T.instrGo)}</button></div>
+      ${applied
+        .map(
+          (t, i) => `<div class="li2"><span>${esc(parseInstruction(t).label || t)}</span><span class="two"><button class="tiny" data-act="instr-keep" data-key="${esc(c.key)}" data-i="${i}">${esc(T.instrKeep)}</button><button class="tiny" data-act="instr-undo" data-key="${esc(c.key)}" data-i="${i}">${esc(T.instrUndo)}</button></span></div>`
+        )
+        .join('')}
+      <p class="note">${esc(T.instrNote)}</p>
+      <div class="field"><label for="p-${id}">${esc(giv)} 이야기 한 문장 (선택)</label>
+        <input id="p-${id}" data-field="1" value="${fieldValue('p-' + id, prof.praise ? prof.praise.text : '')}" placeholder="예 어제 분수 문제를 끝까지 풀었어요" autocomplete="off"></div>
+      <div class="btns"><button class="btn ghost" data-act="praise-save" data-key="${esc(c.key)}" data-id="${esc(c.studentId)}">${esc(T.praiseBtn)}</button></div>
+      <p class="note">${esc(T.praiseNote)}</p>
+      <p class="lab2">${esc(T.manualTitle)}</p>
+      <textarea data-edit="${esc(c.key)}">${esc(edited)}</textarea>
+      <div class="btns"><button class="btn ghost" data-act="profile-open" data-id="${esc(c.studentId)}">${esc(T.profileBtn)}</button></div>
+    </div></details>`;
+}
+
+function ruleList(rules, delAct, extra) {
+  if (!rules.length) return `<p class="note">${esc(T.rulesNone)}</p>`;
+  return rules
+    .map((t, i) => `<div class="li2"><span>${esc(parseInstruction(t).label || t)}</span><button class="tiny" data-act="${delAct}" data-i="${i}" ${extra || ''}>${esc(T.ruleDel)}</button></div>`)
+    .join('');
+}
+
+function renderProfile() {
+  const s = findStudent(state, ui.profileId);
+  if (!s) return '';
+  const p = getProfile(state, s.id);
+  const baseTone = (state.academy.style && state.academy.style.tone) || 'warm';
+  const style = resolveStyle(state, s.id, [], today);
+  const month = monthOf(today);
+  const sample = composeMessage(
+    'confirm1',
+    { academy: state.academy.name, director: state.academy.director, name: s.name, month, dueDate: dueDate(month, s.dueDay), fee: s.fee, d: 2, account: state.academy.account || '', hist: { total: 0, late: 0 } },
+    style
+  ).text;
+  const toneItems = [{ value: '', label: T.toneDefault }].concat(TONE_KEYS.map((k) => ({ value: k, label: TONE_LABEL[k] })));
+  const an = ui.analysis;
+  const anHtml = an
+    ? an.tone
+      ? `<div class="card inner"><p><b>${esc(TONE_LABEL[an.tone])}</b> 같습니다 (${esc(an.confidence)})</p><p class="note">${esc(an.reason)} / 근거 낱말 ${esc(an.evidence.join(' '))}</p>${an.soft.length ? `<p class="note bad">돈 이야기를 조심스러워하실 수 있어 보입니다 부드러운 글을 추천합니다</p>` : ''}<p class="note">${esc(T.analyzeGuess)}</p><div class="btns"><button class="btn primary" data-act="analyze-apply">${esc(T.analyzeApply)}</button></div></div>`
+      : `<p class="note bad">${esc(an.reason)}</p>`
+    : '';
+  return `<div class="overlay" data-act="close-profile"><div class="sheet" data-stop="1">
+    <h2>${esc(s.name)} 학부모님과 소통하는 방식</h2>
+    <div class="card">
+      <h3>${esc(T.toneTitle)}</h3>
+      ${chipRow(toneItems, p.tone || '', 'set-tone')}
+      <p class="note">${esc(p.tone ? TONE_HINT[p.tone] : `원장님 기본 말투(${TONE_LABEL[baseTone]})를 따릅니다`)}</p>
+      ${p.basis && p.basis.length ? `<p class="note">추정 근거 ${esc(p.basis.join(' '))} (${esc(p.basisDate || '')})</p>` : ''}
+      <h3>${esc(T.callTitle)}</h3>
+      ${chipRow(CALLS.map((x) => ({ value: x, label: x })), p.call || '학부모님', 'set-call')}
+    </div>
+    <div class="card">
+      <h3>${esc(T.rulesTitle)}</h3>
+      ${ruleList(p.rules || [], 'rule-del')}
+      <div class="field"><input id="pr-rule" data-field="1" value="${fieldValue('pr-rule')}" placeholder="${esc(T.rulePlaceholder)}" autocomplete="off"></div>
+      <div class="btns"><button class="btn navy" data-act="rule-add">${esc(T.ruleAdd)}</button></div>
+      <p class="note">예 ${OP_EXAMPLES.map((x) => esc(x)).join(' / ')}</p>
+    </div>
+    <div class="card">
+      <h3>${esc(T.analyzeTitle)}</h3>
+      <p class="note">${esc(T.analyzeHint)}</p>
+      <textarea id="pr-analyze" data-field="1">${fieldValue('pr-analyze')}</textarea>
+      <div class="btns"><button class="btn navy" data-act="analyze">${esc(T.analyzeBtn)}</button></div>
+      ${anHtml}
+    </div>
+    <div class="card"><h3>${esc(T.previewTitle)}</h3><div class="msg"><pre>${esc(sample)}</pre></div></div>
+    <div class="btns"><button class="btn primary" data-act="close-profile">${esc(T.closeBtn)}</button></div>
+  </div></div>`;
+}
+
 function renderParsed() {
   const p = ui.parsed;
   if (!p) return '';
@@ -1459,7 +2033,7 @@ function todaySent() {
 }
 
 function renderMain() {
-  const cards = buildCards(state, today);
+  const cards = buildCards(state, today, { instr: ui.instr });
   const g = splitCards(cards);
   const sum = eveningSummary(state, today);
   const sent = todaySent();
@@ -1530,6 +2104,27 @@ function renderSheet() {
       <p class="note">${esc(T.scopeNote)}</p>
     </div>
     <div class="card">
+      <h3>${esc(T.academyStyleTitle)}</h3>
+      <p class="note">${esc(T.academyStyleHint)}</p>
+      ${chipRow(TONE_KEYS.map((k) => ({ value: k, label: TONE_LABEL[k] })), (state.academy.style && state.academy.style.tone) || 'warm', 'a-tone')}
+      ${ruleList((state.academy.style && state.academy.style.rules) || [], 'a-rule-del')}
+      <div class="field"><input id="a-rule" data-field="1" value="${fieldValue('a-rule')}" placeholder="${esc(T.rulePlaceholder)}" autocomplete="off"></div>
+      <div class="btns"><button class="btn navy" data-act="a-rule-add">${esc(T.ruleAdd)}</button></div>
+      <div class="field"><label for="s-account">${esc(T.accountLabel)}</label><input id="s-account" value="${esc(state.academy.account || '')}" placeholder="예 광주은행 123-45-678901 김하늘"></div>
+      <div class="btns"><button class="btn ghost" data-act="save-academy">저장</button></div>
+    </div>
+    <div class="card">
+      <details><summary>${esc(T.parentListTitle)} (${state.students.filter((x) => x.active).length}명)</summary>
+        ${state.students
+          .filter((x) => x.active)
+          .map((x) => {
+            const pp = getProfile(state, x.id);
+            return `<div class="li2"><span>${esc(x.name)} <small>${esc(pp.tone ? TONE_LABEL[pp.tone] : '기본')}${pp.rules && pp.rules.length ? ` / 지침 ${pp.rules.length}` : ''}</small></span><button class="tiny" data-act="profile-open" data-id="${esc(x.id)}">열기</button></div>`;
+          })
+          .join('')}
+      </details>
+    </div>
+    <div class="card">
       <div class="field"><label for="s-academy">학원 이름</label><input id="s-academy" value="${esc(state.academy.name)}"></div>
       <div class="field"><label for="s-director">원장님 성함</label><input id="s-director" value="${esc(state.academy.director)}"></div>
       <div class="btns"><button class="btn ghost" data-act="save-academy">저장</button></div>
@@ -1555,6 +2150,7 @@ function render() {
       renderDock() +
       (ui.queue.length ? `<div class="sendbar"><button class="btn" data-act="send-next">${esc(T.sendNext)} (${ui.queue.length}건 남음)</button></div>` : '') +
       (ui.sheet ? renderSheet() : '') +
+      (ui.profileId ? renderProfile() : '') +
       (ui.toast ? `<div class="toast" role="status">${esc(ui.toast)}</div>` : '');
   }
   if (keep) {
@@ -1574,7 +2170,7 @@ function render() {
 /* ---------- 동작 ---------- */
 
 function cardByKey(key) {
-  return buildCards(state, today).find((c) => c.key === key);
+  return buildCards(state, today, { instr: ui.instr }).find((c) => c.key === key);
 }
 
 function approveCards(cards) {
@@ -1584,6 +2180,8 @@ function approveCards(cards) {
     recordMessage(state, { key: c.key, studentId: c.studentId, kind: c.kind, grade: c.grade, status: 'approved', text, date: today });
     items.push({ key: c.key, phone: c.phone, text });
     delete ui.edits[c.key];
+    delete ui.instr[c.key];
+    if (c.praised) updateProfile(state, c.studentId, { praise: null });
   }
   logEvent(state, 'touch', today, { action: cards.length > 1 ? 'approve-batch' : 'approve', count: cards.length });
   saveState();
@@ -1628,6 +2226,131 @@ function onAction(el, ev) {
       render();
       return;
     }
+    case 'instr-chip': {
+      addInstr(key, el.dataset.text);
+      return;
+    }
+    case 'instr-go': {
+      const id = 'i-' + kid(key);
+      const input = document.getElementById(id);
+      const text = ((input && input.value) || ui.fields[id] || '').trim();
+      if (!text) return;
+      if (addInstr(key, text)) ui.fields[id] = '';
+      return;
+    }
+    case 'instr-keep': {
+      const c = cardByKey(key);
+      const list = ui.instr[key] || [];
+      const t = list[Number(el.dataset.i)];
+      if (!c || !t) return;
+      addProfileRule(state, c.studentId, t);
+      list.splice(Number(el.dataset.i), 1);
+      ui.openEdit[key] = true;
+      saveState();
+      showToast(`${c.name} 학부모님께는 앞으로 이렇게 씁니다`);
+      return;
+    }
+    case 'instr-undo': {
+      const list = ui.instr[key] || [];
+      list.splice(Number(el.dataset.i), 1);
+      ui.openEdit[key] = true;
+      delete ui.edits[key];
+      render();
+      return;
+    }
+    case 'praise-save': {
+      const id = 'p-' + kid(key);
+      const input = document.getElementById(id);
+      const text = ((input && input.value) || '').trim();
+      updateProfile(state, el.dataset.id, { praise: text ? { text, date: today } : null });
+      ui.fields[id] = text;
+      ui.openEdit[key] = true;
+      delete ui.edits[key];
+      saveState();
+      showToast(text ? '다음 글에 넣었습니다' : '아이 이야기를 비웠습니다');
+      return;
+    }
+    case 'profile-open':
+      ui.profileId = el.dataset.id;
+      ui.analysis = null;
+      render();
+      return;
+    case 'close-profile':
+      if (el.classList.contains('overlay') && ev.target !== el) return;
+      ui.profileId = null;
+      ui.analysis = null;
+      render();
+      return;
+    case 'set-tone':
+      updateProfile(state, ui.profileId, { tone: el.dataset.value || null });
+      saveState();
+      render();
+      return;
+    case 'set-call':
+      updateProfile(state, ui.profileId, { call: el.dataset.value === '학부모님' ? null : el.dataset.value });
+      saveState();
+      render();
+      return;
+    case 'rule-add': {
+      const input = document.getElementById('pr-rule');
+      const text = ((input && input.value) || '').trim();
+      if (!text) return;
+      if (!parseInstruction(text).understood) {
+        showToast(`${T.instrNone} ${OP_EXAMPLES.slice(0, 3).join(' / ')}`);
+        return;
+      }
+      addProfileRule(state, ui.profileId, text);
+      ui.fields['pr-rule'] = '';
+      saveState();
+      render();
+      return;
+    }
+    case 'rule-del':
+      removeProfileRule(state, ui.profileId, Number(el.dataset.i));
+      saveState();
+      render();
+      return;
+    case 'analyze': {
+      const input = document.getElementById('pr-analyze');
+      ui.fields['pr-analyze'] = input ? input.value : '';
+      ui.analysis = analyzeTone(ui.fields['pr-analyze']);
+      render();
+      return;
+    }
+    case 'analyze-apply':
+      if (ui.analysis && ui.analysis.tone) {
+        updateProfile(state, ui.profileId, { tone: ui.analysis.tone, basis: ui.analysis.evidence, basisDate: today });
+        ui.fields['pr-analyze'] = '';
+        ui.analysis = null;
+        saveState();
+        showToast('이 학부모께 맞춰 쓰겠습니다');
+      }
+      return;
+    case 'a-tone':
+      ensureProfiles(state);
+      state.academy.style.tone = el.dataset.value;
+      saveState();
+      render();
+      return;
+    case 'a-rule-add': {
+      const input = document.getElementById('a-rule');
+      const text = ((input && input.value) || '').trim();
+      if (!text) return;
+      if (!parseInstruction(text).understood) {
+        showToast(`${T.instrNone} ${OP_EXAMPLES.slice(0, 3).join(' / ')}`);
+        return;
+      }
+      addAcademyRule(state, text);
+      ui.fields['a-rule'] = '';
+      saveState();
+      render();
+      return;
+    }
+    case 'a-rule-del':
+      removeAcademyRule(state, Number(el.dataset.i));
+      saveState();
+      render();
+      return;
     case 'sample':
       state = makeSampleAcademy(today).state;
       saveState();
@@ -1644,7 +2367,7 @@ function onAction(el, ev) {
       return;
     }
     case 'approve-batch': {
-      const list = splitCards(buildCards(state, today)).auto;
+      const list = splitCards(buildCards(state, today, { instr: ui.instr })).auto;
       if (list.length) approveCards(list);
       return;
     }
@@ -1692,6 +2415,8 @@ function onAction(el, ev) {
     case 'save-academy': {
       state.academy.name = document.getElementById('s-academy').value.trim() || state.academy.name;
       state.academy.director = document.getElementById('s-director').value.trim();
+      const acc = document.getElementById('s-account');
+      if (acc) state.academy.account = acc.value.trim();
       saveState();
       showToast('저장했습니다');
       return;
@@ -1759,6 +2484,19 @@ function onAction(el, ev) {
   }
 }
 
+function addInstr(key, text) {
+  const r = parseInstruction(text);
+  if (!r.understood) {
+    showToast(`${T.instrNone} ${OP_EXAMPLES.slice(0, 4).join(' / ')}`);
+    return false;
+  }
+  ui.instr[key] = (ui.instr[key] || []).concat(text);
+  ui.openEdit[key] = true;
+  delete ui.edits[key];
+  render();
+  return true;
+}
+
 function runVoice() {
   const input = document.getElementById('voice-input');
   ui.voiceText = input ? input.value : ui.voiceText;
@@ -1809,10 +2547,21 @@ root.addEventListener('input', (ev) => {
     ui.edits[t.dataset.edit] = t.value;
     const pre = t.closest('.card').querySelector('.msg pre');
     if (pre) pre.textContent = t.value;
+  } else if (t.dataset && t.dataset.field) {
+    ui.fields[t.id] = t.value;
   } else if (t.id === 'voice-input') {
     ui.voiceText = t.value;
   }
 });
+
+root.addEventListener(
+  'toggle',
+  (ev) => {
+    const d = ev.target;
+    if (d && d.dataset && d.dataset.open) ui.openEdit[d.dataset.open] = d.open;
+  },
+  true
+);
 
 root.addEventListener('keydown', (ev) => {
   if (ev.key === 'Enter' && ev.target.id === 'voice-input') runVoice();
